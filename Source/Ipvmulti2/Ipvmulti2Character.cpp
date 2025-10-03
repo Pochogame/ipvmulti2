@@ -1,5 +1,4 @@
 #include "Ipvmulti2Character.h"
-#include "Ipvmulti2Character.h"
 #include "Engine/LocalPlayer.h"
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
@@ -13,12 +12,15 @@
 #include "OnlineSubsystem.h"
 #include "Interfaces/OnlineSessionInterface.h"
 #include "OnlineSessionSettings.h"
-
+#include "Net/UnrealNetwork.h"
 
 
 AIpvmulti2Character::AIpvmulti2Character():
 CreateSessionCompleteDelegate(FOnCreateSessionCompleteDelegate::CreateUObject(this,&ThisClass::OnCreateSessionComplete))
 {
+	PrimaryActorTick.bCanEverTick = true;
+	bReplicates = true;
+	
 	// Set size for collision capsule
 	GetCapsuleComponent()->InitCapsuleSize(42.f, 96.0f);
 		
@@ -50,8 +52,19 @@ CreateSessionCompleteDelegate(FOnCreateSessionCompleteDelegate::CreateUObject(th
 	FollowCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("FollowCamera"));
 	FollowCamera->SetupAttachment(CameraBoom, USpringArmComponent::SocketName);
 	FollowCamera->bUsePawnControlRotation = false;
+	
 
-	//Online Subsystem
+	// ------------------------- Salud -------------------------
+	MaxHealth = 100.f;
+	CurrentHealth = MaxHealth;
+
+	// ------------------------- Quirk -------------------------
+	bIsQuirkActive = false;
+	bCanActivateQuirk = true;
+	QuirkDuration = 5.f;
+	QuirkCooldown = 3.f;
+
+	//-------------------Online Subsystem------------------------
 	IOnlineSubsystem*OnlineSubsystem=IOnlineSubsystem::Get();
 	if (OnlineSubsystem)
 	{
@@ -66,8 +79,20 @@ CreateSessionCompleteDelegate(FOnCreateSessionCompleteDelegate::CreateUObject(th
 
 }
 
+void AIpvmulti2Character::BeginPlay()
+{
+	Super::BeginPlay();
+	
+
+	CheckpointLocation = GetActorLocation();
+}
+
+
+
 void AIpvmulti2Character::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 {
+
+	
 	// Set up action bindings
 	if (UEnhancedInputComponent* EnhancedInputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent)) {
 		
@@ -81,6 +106,9 @@ void AIpvmulti2Character::SetupPlayerInputComponent(UInputComponent* PlayerInput
 
 		// Looking
 		EnhancedInputComponent->BindAction(LookAction, ETriggerEvent::Triggered, this, &AIpvmulti2Character::Look);
+
+		EnhancedInputComponent->BindAction(QuirkAction, ETriggerEvent::Started, this, &AIpvmulti2Character::ActivateQuirk);
+		
 	}
 	else
 	{
@@ -146,6 +174,129 @@ void AIpvmulti2Character::DoJumpEnd()
 {
 	// signal the character to stop jumping
 	StopJumping();
+}
+
+// ------------------------- Salud -------------------------
+void AIpvmulti2Character::OnRep_CurrentHealth()
+{
+    OnHealthUpdate();
+}
+
+void AIpvmulti2Character::OnHealthUpdate_Implementation()
+{
+    if (IsLocallyControlled())
+    {
+        GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Blue, FString::Printf(TEXT("Health: %f"), CurrentHealth));
+        if (CurrentHealth <= 0)
+            GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Red, TEXT("DEAD"));
+    }
+
+    if (HasAuthority() && CurrentHealth <= 0.f)
+        HandleDeath();
+}
+
+void AIpvmulti2Character::SetCurrentHealth(float healthValue)
+{
+    if (HasAuthority())
+    {
+        CurrentHealth = FMath::Clamp(healthValue, 0.f, MaxHealth);
+        OnHealthUpdate();
+    }
+}
+
+float AIpvmulti2Character::TakeDamage(float DamageTaken, FDamageEvent const& DE, AController* I, AActor* C)
+{
+    float Applied = Super::TakeDamage(DamageTaken, DE, I, C);
+    if (Applied > 0.f && HasAuthority())
+        SetCurrentHealth(CurrentHealth - Applied);
+    return Applied;
+}
+
+void AIpvmulti2Character::HandleDeath()
+{
+    if (USkeletalMeshComponent* Skel = GetMesh())
+    {
+        Skel->SetSimulatePhysics(true);
+        Skel->SetCollisionProfileName(TEXT("Ragdoll"));
+    }
+    if (APlayerController* PC = Cast<APlayerController>(GetController()))
+    {
+        DisableInput(PC);
+    }
+}
+
+// ------------------------- Quirk -------------------------
+void AIpvmulti2Character::ActivateQuirk()
+{
+    
+    if (bIsQuirkActive)
+    {
+        
+        ServerDeactivateQuirk(true);
+    }
+    
+    else if (bCanActivateQuirk)
+    {
+        
+        ServerActivateQuirk();
+    }
+}
+
+void AIpvmulti2Character::ServerActivateQuirk_Implementation()
+{
+    
+    if (bIsQuirkActive || !bCanActivateQuirk) return;
+
+    bIsQuirkActive = true;
+    bCanActivateQuirk = false;
+
+    GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Purple, TEXT("Quirk Activated!"));
+
+    
+    GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_GameTraceChannel1, ECR_Ignore);
+
+    
+    GetWorldTimerManager().SetTimer(QuirkTimerHandle, this, &AIpvmulti2Character::ServerDeactivateQuirk_Auto, QuirkDuration, false);
+}
+
+void AIpvmulti2Character::ServerDeactivateQuirk_Auto()
+{
+    ServerDeactivateQuirk(false);
+}
+
+void AIpvmulti2Character::ServerDeactivateQuirk_Implementation(bool bManual)
+{
+    if (!bIsQuirkActive) return;
+
+    bIsQuirkActive = false;
+
+    GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Purple, TEXT("Quirk Deactivated!"));
+
+    
+    GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_GameTraceChannel1, ECR_Block);
+
+    
+    if (bManual)
+    {
+        GetWorldTimerManager().ClearTimer(QuirkTimerHandle);
+    }
+
+    
+    GetWorldTimerManager().SetTimer(CooldownTimerHandle, this, &AIpvmulti2Character::ResetQuirkCooldown, QuirkCooldown, false);
+}
+
+void AIpvmulti2Character::ResetQuirkCooldown()
+{
+    bCanActivateQuirk = true;
+    GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Green, TEXT("Quirk Ready!"));
+}
+
+// ------------------------- Replication -------------------------
+void AIpvmulti2Character::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+    DOREPLIFETIME(AIpvmulti2Character, CurrentHealth);
+    DOREPLIFETIME(AIpvmulti2Character, bIsQuirkActive);
 }
 
 void AIpvmulti2Character::CreateGameSession()
